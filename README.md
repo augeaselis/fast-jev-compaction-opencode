@@ -250,7 +250,9 @@ decision-model identifier. `localBaseUrl` accepts a server origin
 The plugin sends one request containing the compact state and a batch of yes/no
 (`noul`) questions; responses are probabilities between 0 and 1. Servers cap one
 request at **64 questions** (the hosted gateway rejects more), and local endpoints
-stay under a conservative **60 KiB UTF-8 JSON** request size. Batches therefore hold
+stay under a conservative **60 KiB UTF-8 JSON** request size. Both caps are client
+defaults — `maxQuestions` and `maxRequestBytes` override them for servers with
+different limits. Batches therefore hold
 at most **32 tool calls** — `maxCallsPerBatch`, default `32` in System One mode — and
 additional batches reuse the same state. The plugin defaults to `maxStateTokens: 8000`
 and `maxRequestTokens: 12500` in System One mode, room for a full 32-call batch; both
@@ -473,6 +475,8 @@ current OpenCode V2 compaction hook can express.
 | `maxCallsPerBatch` | unlimited (`32` System One) | Tool calls one request asks about; 32 calls = the 64-question server cap |
 | `truncateHeadChars` | `300` | Characters retained when only a result is dropped |
 | `serverContextTokens` | none | Decision server's binding prompt ceiling; derives `requestBudget` and caps `maxStateTokens`/`maxRequestTokens` |
+| `maxRequestBytes` | `61440` (System One) | Serialized request-body cap; raise together with `maxStateTokens`/`maxRequestTokens` on servers that accept larger bodies |
+| `maxQuestions` | `64` (System One) | Questions per request; the hosted gateway rejects more than 64 |
 | `minReductionRatio` | `0.25` | Fall back to native compaction below this reduction |
 | `logFile` | OpenCode data log path | Override diagnostics file |
 | `fallbackModel` | none | Model for the plugin's chunked summarizer fallback (e.g. `small_summarizer`) |
@@ -498,6 +502,13 @@ configured ones:
   with `TOKENS_PER_CALL = 130` — the safe upper bound of the two `noul` questions
   asked about one call (measured 125 across real OpenCode tools).
 - Explicit values can only lower the derived caps, never raise them.
+
+The System One backend serializes state into a JSON request body, so a small body
+cap can bind before the token budget does: at the measured ~3 bytes per estimated
+state token, the default 60 KiB cap stops one request at roughly 14K state tokens.
+Deployments whose decision server accepts larger bodies should raise
+`maxRequestBytes` together with `maxStateTokens`/`maxRequestTokens` (131072 bytes
+pairs with a 40000-token `serverContextTokens`), or the token budget goes unused.
 
 Example — a ceiling of 12288 with the System One defaults (`maxCallsPerBatch: 32`,
 `maxStateTokens: 8000`, `maxRequestTokens: 12500`):

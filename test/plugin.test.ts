@@ -42,6 +42,21 @@ describe('resolveConfig', () => {
     })).toMatchObject({ maxStateTokens: 4000, maxRequestTokens: 5000, maxCallsPerBatch: 8 });
   });
 
+  it('passes System One request caps through when set', () => {
+    const config = resolveConfig({
+      backend: 'systemone', localModel: 'tev1:0.8b',
+      maxRequestBytes: 131_072, maxQuestions: 96,
+    });
+    expect(config.maxRequestBytes).toBe(131_072);
+    expect(config.maxQuestions).toBe(96);
+  });
+
+  it('leaves System One request caps to client defaults when unset', () => {
+    const config = resolveConfig({ backend: 'systemone', localModel: 'tev1:0.8b' });
+    expect(config.maxRequestBytes).toBeUndefined();
+    expect(config.maxQuestions).toBeUndefined();
+  });
+
   it('carries a local bearer token without conflating it with the TypeSafe key', () => {
     const config = resolveConfig({ backend: 'local', localApiKey: 'sk-proxy', apiKey: 'sk-typesafe' });
     expect(config.localApiKey).toBe('sk-proxy');
@@ -326,5 +341,34 @@ describe('createAsker', () => {
 
     expect(peak).toBe(2);
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('splits System One questions by the configured maxQuestions', async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { questions: Record<string, unknown> };
+      const answers = Object.fromEntries(
+        Object.keys(body.questions).map((name) => [name, { noul: 0.4 }]),
+      );
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const config = resolveConfig({
+      backend: 'systemone',
+      localModel: 'decision_text',
+      maxQuestions: 2,
+    });
+    const asker = createAsker(config, { info() {}, warn() {}, error() {} } as Logger);
+
+    const state = { context: 'Fix tests', goal: 'Keep evidence', history: [] };
+    const questions = {
+      call_a: { type: 'noul' as const, instructions: 'Keep a?' },
+      call_b: { type: 'noul' as const, instructions: 'Keep b?' },
+      call_c: { type: 'noul' as const, instructions: 'Keep c?' },
+    };
+    const result = await asker.ask(state, questions);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(Object.keys(result.answers)).toHaveLength(3);
   });
 });

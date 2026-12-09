@@ -76,6 +76,10 @@ export interface FastJevConfig extends CompactOptions {
   /** Defaults to `localApiKey`. */
   fallbackApiKey?: string;
   fallbackContextTokens: number;
+  /** System One serialized request-body cap; unset = the client's conservative default. */
+  maxRequestBytes?: number;
+  /** System One questions-per-request cap; unset = the client default (64). */
+  maxQuestions?: number;
 }
 
 const DEFAULTS = {
@@ -123,6 +127,8 @@ export function resolveConfig(options: PluginOptions = {}): FastJevConfig {
     'maxCallsPerBatch',
     'truncateHeadChars',
     'serverContextTokens',
+    'maxRequestBytes',
+    'maxQuestions',
   ] as const) {
     const value = options[key];
     if (typeof value === 'number' && Number.isFinite(value)) config[key] = value;
@@ -267,6 +273,8 @@ export function createAsker(config: FastJevConfig, logger: Logger): JevAsker {
       baseUrl: config.localBaseUrl,
       model: config.localModel ?? '',
       apiKey: config.localApiKey,
+      maxRequestBytes: config.maxRequestBytes,
+      maxQuestions: config.maxQuestions,
       fetch: async (url, init) => {
         const started = Date.now();
         logger.info('classifier request', {
