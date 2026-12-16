@@ -15,7 +15,7 @@ export const PART_MAX_TOKENS = 1200;
 export const REDUCE_MAX_TOKENS = 3000;
 
 /** Per-request deadline for the fallback summarizer calls. */
-export const FALLBACK_REQUEST_TIMEOUT_MS = 120_000;
+export const FALLBACK_REQUEST_TIMEOUT_MS = 300_000;
 
 function json(value: unknown): string {
   try {
@@ -135,6 +135,8 @@ export interface FallbackSummaryOptions {
   contextTokens: number;
   /** Override for tests; default {@link FALLBACK_REQUEST_TIMEOUT_MS}. */
   timeoutMs?: number;
+  /** Optional progress callback, one event per chunk and reduce step. */
+  onProgress?: (event: string, fields: Record<string, unknown>) => void;
 }
 
 export interface FallbackSummary {
@@ -197,22 +199,45 @@ export async function chunkedSummary(
   const budget = Math.floor(options.contextTokens * CHUNK_SHARE);
   const { chunks, truncatedMessages } = chunkTranscript(transcript, budget);
   if (chunks.length === 0) throw new Error('fallback summarizer got an empty transcript');
+  options.onProgress?.('chunked fallback planned', {
+    chunks: chunks.length,
+    budgetTokens: budget,
+    truncatedMessages,
+  });
 
   const parts = await Promise.all(
-    chunks.map((text, index) =>
-      options.schedule(async () =>
-        chatCompletion(
-          options,
-          `part ${index + 1} of ${chunks.length} of a coding session transcript; ${SECTION_PROMPT}\n\n${text}`,
-          PART_MAX_TOKENS,
-        ),
-      ),
-    ),
+    chunks.map((text, index) => {
+      const started = Date.now();
+      return options.schedule(async () => {
+        try {
+          const part = await chatCompletion(
+            options,
+            `part ${index + 1} of ${chunks.length} of a coding session transcript; ${SECTION_PROMPT}\n\n${text}`,
+            PART_MAX_TOKENS,
+          );
+          options.onProgress?.('chunked fallback part complete', {
+            index: index + 1,
+            of: chunks.length,
+            durationMs: Date.now() - started,
+          });
+          return part;
+        } catch (error) {
+          options.onProgress?.('chunked fallback part failed', {
+            index: index + 1,
+            of: chunks.length,
+            durationMs: Date.now() - started,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw error;
+        }
+      });
+    }),
   );
 
   // The section template mirrors OpenCode core's
   // `packages/core/src/session/compaction.ts` SUMMARY_TEMPLATE — the checkpoint
   // format is the contract; core owns its wording.
+  const reduceStarted = Date.now();
   const summary = await chatCompletion(
     options,
     [
@@ -224,5 +249,8 @@ export async function chunkedSummary(
     ].join('\n'),
     REDUCE_MAX_TOKENS,
   );
+  options.onProgress?.('chunked fallback reduce complete', {
+    durationMs: Date.now() - reduceStarted,
+  });
   return { summary, chunkCount: chunks.length, truncatedMessages };
 }

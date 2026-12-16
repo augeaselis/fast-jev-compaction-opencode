@@ -437,10 +437,15 @@ On a compaction request:
 4. JEV classifies eligible calls/results — the history is fitted into one state,
    or sliced into consecutive buckets when it cannot fit one.
 5. The plugin rebuilds the retained transcript.
-6. If reduction reaches `minReductionRatio`, the plugin supplies its own checkpoint.
-7. Otherwise OpenCode's normal compaction path remains available — or, with
+6. When `fallbackModel` is set and the original transcript is oversized, the
+   retained transcript from step 5 is **chained** into the chunked summarizer,
+   which produces the checkpoint summary (see [Chunked fallback](#chunked-fallback)).
+   JEV does the pruning; the summarizer only sees what is left.
+7. For transcripts inside the fallback window, a reduction reaching
+   `minReductionRatio` ships the deterministic checkpoint verbatim.
+8. Otherwise OpenCode's normal compaction path remains available — or, with
    `fallbackModel` set and an oversized transcript, the plugin's chunked summarizer
-   does (see [Chunked fallback](#chunked-fallback)).
+   does.
 
 ### Current OpenCode limitation
 
@@ -483,6 +488,7 @@ current OpenCode V2 compaction hook can express.
 | `fallbackBaseUrl` | `localBaseUrl` | Base URL the fallback summarizer model is served at |
 | `fallbackApiKey` | `localApiKey` | Bearer token for the fallback summarizer endpoint |
 | `fallbackContextTokens` | `131072` | Fallback summarizer's context window; chunks use 60% of it |
+| `fallbackTimeoutMs` | `300000` | Per-request deadline for fallback summarizer calls |
 
 ## Sizing to the decision server
 
@@ -546,28 +552,39 @@ elsewhere. The chunked fallback runs one request per chunk against
 `fallbackBaseUrl`, so it can run alongside a pooled decision model without
 oversubscribing it.
 
-The plugin can summarize instead: set `fallbackModel` (e.g. `small_summarizer`) and,
-on any fallback path (a failed batch, a reduction below `minReductionRatio`, no
-eligible calls), when the transcript exceeds 60% of `fallbackContextTokens`, it does:
+The plugin can summarize instead: set `fallbackModel` (e.g. `summarizer`) and,
+when the original transcript exceeds 60% of `fallbackContextTokens`, it **chains**
+compaction:
 
-1. **Chunk**: consecutive message slices whose serialized form fits 60% of
-   `fallbackContextTokens` estimated tokens. A single message over the budget is
-   head+tail truncated to fit, and the count is logged as `truncatedMessages`.
-2. **Map**: through the same `localConcurrency` cap, one chat-completions call per
+1. **Prune (fast-JEV)**: classify completed tool calls and rebuild the retained
+   transcript. Partial answers are applied; unanswered calls stay.
+2. **Chunk**: take the JEV-retained transcript (`result.messages`, not the raw
+   original) and split it into consecutive message slices whose serialized form fits
+   60% of `fallbackContextTokens` estimated tokens. A single message over the budget
+   is head+tail truncated to fit, and the count is logged as `truncatedMessages`.
+   If classification itself failed before producing a result, the original transcript
+   is chunked instead.
+3. **Map**: through the same `localConcurrency` cap, one chat-completions call per
    chunk (`model: fallbackModel`, `temperature: 0`, `max_tokens: 1200`) with the
    part prompt and the chunk's serialized text.
-3. **Reduce**: one final call (`max_tokens: 3000`) combining the part summaries in
+4. **Reduce**: one final call (`max_tokens: 3000`) combining the part summaries in
    order into the final checkpoint summary, using the exact section template
    OpenCode core expects.
-4. `event.result = { summary, metadata: { plugin, backend, fallback: "chunked-summary",
-   chunks, model, transcriptTokens } }`.
+5. `event.result = { summary, metadata: { plugin, backend, fallback: "chunked-summary",
+   chained, chunks, model, transcriptTokens, originalTranscriptTokens, ...JEV stats } }`.
 
-Any failure (transport, non-200, empty reply) — warn log, return. OpenCode's normal
-compaction path remains available.
+Transcripts inside the fallback window keep the verbatim fast-JEV checkpoint path.
+Progress is logged as `chunked fallback planned`, `chunked fallback part complete`
+(per chunk, with duration) and `chunked fallback reduce complete`.
 
-Per-request deadlines: 120s for summarizer requests, `requestTimeoutMs` (default
-180000) for classifier batches. A timed-out classifier batch fails alone; with the
-partial-answer handling the rest of the compaction survives.
+Any failure (transport, non-200, empty reply) — warn log; if the JEV result meets
+`minReductionRatio`, its verbatim checkpoint ships instead, otherwise OpenCode's
+normal compaction path remains available.
+
+Per-request deadlines: 300s (`fallbackTimeoutMs`) for summarizer requests,
+`requestTimeoutMs` (default 180000) for classifier batches. A timed-out classifier
+batch fails alone; with the partial-answer handling the rest of the compaction
+survives.
 
 ## Troubleshooting
 

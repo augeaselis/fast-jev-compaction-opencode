@@ -2,7 +2,13 @@ import { Plugin } from '@opencode/plugin';
 
 import { JevClient } from './client.js';
 import { PartialCompactionError, compact, reductionRatio, resolveOptions } from './compact.js';
-import { CHUNK_SHARE, FALLBACK_CONTEXT_TOKENS, chunkedSummary, serializeChunk } from './fallback.js';
+import {
+  CHUNK_SHARE,
+  FALLBACK_CONTEXT_TOKENS,
+  FALLBACK_REQUEST_TIMEOUT_MS,
+  chunkedSummary,
+  serializeChunk,
+} from './fallback.js';
 import { LOCAL_BASE_URL, LOCAL_MODEL, LocalJevAsker, createScheduler } from './local.js';
 import { createLogger, defaultLogPath, errorSummary, safeUrl, type Logger } from './log.js';
 import { collectToolCalls, estimateTokens } from './state.js';
@@ -76,6 +82,7 @@ export interface FastJevConfig extends CompactOptions {
   /** Defaults to `localApiKey`. */
   fallbackApiKey?: string;
   fallbackContextTokens: number;
+  fallbackTimeoutMs: number;
   /** System One serialized request-body cap; unset = the client's conservative default. */
   maxRequestBytes?: number;
   /** System One questions-per-request cap; unset = the client default (64). */
@@ -88,6 +95,7 @@ const DEFAULTS = {
   localContextTokens: 64_000,
   minReductionRatio: 0.25,
   fallbackContextTokens: FALLBACK_CONTEXT_TOKENS,
+  fallbackTimeoutMs: FALLBACK_REQUEST_TIMEOUT_MS,
 };
 
 function stringOption(options: PluginOptions, key: string): string | undefined {
@@ -108,6 +116,7 @@ export function resolveConfig(options: PluginOptions = {}): FastJevConfig {
     localContextTokens: Math.max(1, numberOption(options, 'localContextTokens', DEFAULTS.localContextTokens)),
     minReductionRatio: Math.max(0, Math.min(1, numberOption(options, 'minReductionRatio', DEFAULTS.minReductionRatio))),
     fallbackContextTokens: Math.max(1, numberOption(options, 'fallbackContextTokens', DEFAULTS.fallbackContextTokens)),
+    fallbackTimeoutMs: Math.max(1, numberOption(options, 'fallbackTimeoutMs', DEFAULTS.fallbackTimeoutMs)),
   };
 
   // Smaller default state avoids exceeding Ollama's 64 KiB text/schema limit.
@@ -413,6 +422,8 @@ export const FastJevCompaction = Plugin.define({
       truncateHeadChars: resolved.truncateHeadChars,
       minReductionRatio: config.minReductionRatio,
       fallbackModel: config.fallbackModel,
+      fallbackContextTokens: config.fallbackContextTokens,
+      fallbackTimeoutMs: config.fallbackTimeoutMs,
       logFile,
     });
 
@@ -420,53 +431,97 @@ export const FastJevCompaction = Plugin.define({
       const sessionID = event.sessionID;
       const nativeMessages = event.messages as unknown as NativeMessage[];
       let transcript: Message[] | undefined;
+      let originalTokens: number | undefined;
+      let candidateCalls = 0;
 
-      /**
-       * The plugin's chunked summarizer fallback: OpenCode core's compaction
-       * summarizer has a finite window and would silently drop the oldest
-       * history to fit, so an oversized transcript is summarized here instead.
-       * Any failure leaves the fallback to core, as when `fallbackModel` is
-       * unset.
-       */
-      const runChunkedFallback = async (): Promise<void> => {
-        const adapted = transcript ?? toCompactionMessages(nativeMessages);
-        if (!config.fallbackModel || adapted.length === 0) return;
-        const transcriptTokens = estimateTokens(serializeCompaction(adapted));
-        if (transcriptTokens <= Math.floor(config.fallbackContextTokens * CHUNK_SHARE)) return;
+      const chunkBudgetTokens = Math.floor(config.fallbackContextTokens * CHUNK_SHARE);
+      const tokensOf = (messages: readonly Message[]): number =>
+        estimateTokens(serializeCompaction(messages));
+      const originalTranscriptTokens = (): number => {
+        if (originalTokens === undefined) {
+          originalTokens = tokensOf(transcript ?? toCompactionMessages(nativeMessages));
+        }
+        return originalTokens;
+      };
+      // Chain fast-JEV pruning into the summarizer for transcripts too large for
+      // the native compaction window; smaller transcripts keep the verbatim
+      // checkpoint path.
+      const chainingActive = (): boolean =>
+        config.fallbackModel !== undefined && originalTranscriptTokens() > chunkBudgetTokens;
+
+      interface ChainedOutcome {
+        originalTokens: number;
+        result?: CompactResult;
+        ratio?: number;
+        partial?: boolean;
+        candidateCount?: number;
+      }
+
+      const runChunkedFallback = async (
+        source: readonly Message[],
+        chain: ChainedOutcome,
+      ): Promise<boolean> => {
+        if (!config.fallbackModel || source.length === 0) return false;
+        const transcriptTokens = tokensOf(source);
         try {
-          const summary = await chunkedSummary(adapted, {
+          const summary = await chunkedSummary(source, {
             baseUrl: config.fallbackBaseUrl ?? config.localBaseUrl ?? LOCAL_BASE_URL,
             model: config.fallbackModel,
             apiKey: config.fallbackApiKey ?? config.localApiKey,
             schedule: fallbackSchedule,
             fetch,
             contextTokens: config.fallbackContextTokens,
+            timeoutMs: config.fallbackTimeoutMs,
+            onProgress: (eventName, fields) =>
+              logger.info(eventName, { session: sessionID, model: config.fallbackModel, ...fields }),
           });
+          const result = chain.result;
           event.result = {
             summary: summary.summary,
             metadata: {
               plugin: 'fast-jev-compaction-opencode',
               backend: config.backend,
               fallback: 'chunked-summary',
+              chained: result !== undefined,
               chunks: summary.chunkCount,
               model: config.fallbackModel,
               transcriptTokens,
+              originalTranscriptTokens: chain.originalTokens,
               truncatedMessages: summary.truncatedMessages,
+              ...(result
+                ? {
+                    calls: result.stats.calls,
+                    candidateCalls: chain.candidateCount ?? 0,
+                    pinned: result.stats.pinned,
+                    jevBatches: result.stats.requests,
+                    kept: result.stats.kept,
+                    resultsDropped: result.stats.resultsDropped,
+                    callsDropped: result.stats.callsDropped,
+                    reductionRatio: chain.ratio ?? 0,
+                    ...(chain.partial ? { partial: true } : {}),
+                  }
+                : {}),
             },
           };
           logger.info('compaction outcome', {
             session: sessionID,
             outcome: 'override',
             fallback: 'chunked-summary',
+            chained: result !== undefined,
             chunks: summary.chunkCount,
             truncatedMessages: summary.truncatedMessages,
             transcriptTokens,
+            originalTranscriptTokens: chain.originalTokens,
+            ...(chain.ratio !== undefined ? { reduction: percent(chain.ratio) } : {}),
+            ...(chain.partial ? { partial: true } : {}),
           });
+          return true;
         } catch (error) {
           logger.warn('chunked fallback failed', {
             session: sessionID,
             ...errorSummary(error),
           });
+          return false;
         }
       };
 
@@ -508,7 +563,7 @@ export const FastJevCompaction = Plugin.define({
 
         transcript = toCompactionMessages(nativeMessages);
         const calls = collectToolCalls(transcript, resolved.preserveRecentMessages);
-        const candidateCalls = calls.filter((call) => !call.pinned).length;
+        candidateCalls = calls.filter((call) => !call.pinned).length;
         logger.info('transcript adapted', {
           session: sessionID,
           adaptedMessages: transcript.length,
@@ -528,29 +583,39 @@ export const FastJevCompaction = Plugin.define({
         }
 
         let result: CompactResult;
+        let partial = false;
+        let partialError: PartialCompactionError | undefined;
         try {
           result = await compact(transcript, asker, config);
         } catch (error) {
-          if (!(error instanceof PartialCompactionError)) throw error;
+          if (!(error instanceof PartialCompactionError)) {
+            logger.warn('compaction outcome', {
+              session: sessionID,
+              outcome: 'fallback',
+              ...errorSummary(error),
+            });
+            if (chainingActive()) {
+              await runChunkedFallback(transcript, {
+                originalTokens: originalTranscriptTokens(),
+                candidateCount: candidateCalls,
+              });
+            }
+            return;
+          }
           // A failed batch must not discard the batches that answered: the
           // result already applies every answered batch, the rest kept.
+          partial = true;
+          partialError = error;
           result = error.result;
           const partialRatio = reductionRatio(result);
-          if (partialRatio >= config.minReductionRatio) {
-            logger.warn('partial compaction shipped', {
+          if (partialRatio < config.minReductionRatio) {
+            logger.warn('partial compaction below minimum', {
               session: sessionID,
               ...errorSummary(error),
               reduction: percent(partialRatio),
+              minimum: percent(config.minReductionRatio),
             });
-            shipOverride(result, partialRatio, candidateCalls, true);
-            return;
           }
-          logger.warn('partial compaction below minimum', {
-            session: sessionID,
-            ...errorSummary(error),
-            reduction: percent(partialRatio),
-            minimum: percent(config.minReductionRatio),
-          });
         }
 
         const ratio = reductionRatio(result);
@@ -566,6 +631,7 @@ export const FastJevCompaction = Plugin.define({
           reduction: percent(ratio),
         });
 
+        const chain = chainingActive();
         if (ratio < config.minReductionRatio) {
           const reason =
             result.stats.requests === 0
@@ -578,18 +644,43 @@ export const FastJevCompaction = Plugin.define({
             reduction: percent(ratio),
             minimum: percent(config.minReductionRatio),
           });
-          await runChunkedFallback();
-          return;
+          if (!chain) return;
         }
 
-        shipOverride(result, ratio, candidateCalls, false);
+        if (chain) {
+          const summarized = await runChunkedFallback(result.messages, {
+            originalTokens: originalTranscriptTokens(),
+            result,
+            ratio,
+            partial,
+            candidateCount: candidateCalls,
+          });
+          if (summarized) return;
+          // Summarizer failed: keep the pruned verbatim checkpoint when it meets
+          // the minimum; otherwise leave the compaction to OpenCode core.
+          if (ratio < config.minReductionRatio) return;
+        }
+
+        if (partial && partialError) {
+          logger.warn('partial compaction shipped', {
+            session: sessionID,
+            ...errorSummary(partialError),
+            reduction: percent(ratio),
+          });
+        }
+        shipOverride(result, ratio, candidateCalls, partial);
       } catch (error) {
         logger.warn('compaction outcome', {
           session: sessionID,
           outcome: 'fallback',
           ...errorSummary(error),
         });
-        await runChunkedFallback();
+        if (chainingActive()) {
+          await runChunkedFallback(transcript ?? [], {
+            originalTokens: originalTranscriptTokens(),
+            candidateCount: candidateCalls,
+          });
+        }
       }
     });
   },

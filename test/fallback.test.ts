@@ -269,7 +269,7 @@ describe('partial compaction answers (hook)', () => {
 });
 
 describe('chunked summarizer fallback (hook)', () => {
-  it('takes over an oversized transcript on the fallback path', async () => {
+  it('chains JEV pruning into the summarizer for an oversized transcript', async () => {
     const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = String(init?.body);
       if (body.includes('"state"')) return systemOneReply(body);
@@ -280,8 +280,8 @@ describe('chunked summarizer fallback (hook)', () => {
       backend: 'systemone',
       localModel: 'decision_text',
       preserveRecentMessages: 0,
-      minReductionRatio: 1, // classification always falls back
-      fallbackModel: 'small_summarizer',
+      minReductionRatio: 0,
+      fallbackModel: 'summarizer',
       fallbackBaseUrl: 'http://127.0.0.1:9999/v1',
       fallbackContextTokens: 200,
     });
@@ -296,22 +296,71 @@ describe('chunked summarizer fallback (hook)', () => {
       metadata: {
         plugin: 'fast-jev-compaction-opencode',
         fallback: 'chunked-summary',
-        model: 'small_summarizer',
+        chained: true,
+        model: 'summarizer',
       },
     });
     const metadata = (event.result as { metadata: Record<string, unknown> }).metadata;
-    expect(metadata.chunks).toBeGreaterThan(1);
-    expect(typeof metadata.transcriptTokens).toBe('number');
+    expect(metadata.chunks).toBeGreaterThanOrEqual(1);
+    expect(metadata.originalTranscriptTokens).toBeGreaterThan(120);
+    expect(metadata.transcriptTokens).toBeLessThan(metadata.originalTranscriptTokens as number);
     expect(metadata.truncatedMessages).toBe(0);
+    expect(typeof metadata.callsDropped).toBe('number');
     expect((event.result as { summary: string }).summary).toContain('Objective: done.');
+
     const summarizerCalls = fetchMock.mock.calls.filter(([, init]) =>
       !String(init?.body).includes('"state"'),
     );
-    expect(summarizerCalls.length).toBe(metadata.chunks as number + 1);
-    for (const [url] of summarizerCalls) {
-      expect(String(url)).toBe('http://127.0.0.1:9999/v1/chat/completions');
-    }
-    expect(readFileSync(logFile, 'utf8')).toContain('"fallback":"chunked-summary"');
+    expect(summarizerCalls.length).toBe((metadata.chunks as number) + 1);
+    const promptText = summarizerCalls
+      .map(([, init]) => JSON.parse(String(init?.body)).messages[0].content as string)
+      .join('\n');
+    // The summarizer sees the JEV-pruned remainder, never the dropped calls/results.
+    expect(promptText).toContain('Start the migration work');
+    expect(promptText).toContain('Step 3');
+    expect(promptText).not.toContain('output 1:');
+    expect(promptText).not.toContain('src/module-1.ts');
+
+    const log = readFileSync(logFile, 'utf8');
+    expect(log).toContain('"fallback":"chunked-summary"');
+    expect(log).toContain('"chained":true');
+    expect(log).toContain('chunked fallback planned');
+    expect(log).toContain('chunked fallback part complete');
+  });
+
+  it('ships the verbatim pruned checkpoint if the summarizer fails after a strong reduction', async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = String(init?.body);
+      if (body.includes('"state"')) return systemOneReply(body);
+      return new Response('nope', { status: 500 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { hook, logFile } = await setupPlugin({
+      backend: 'systemone',
+      localModel: 'decision_text',
+      preserveRecentMessages: 0,
+      minReductionRatio: 0,
+      fallbackModel: 'summarizer',
+      fallbackContextTokens: 200,
+    });
+
+    const event: Record<string, unknown> = {
+      sessionID: 'ses_chained_fail',
+      messages: nativeOf(transcript(3)),
+    };
+    await hook(event);
+    expect(event.result).toMatchObject({
+      metadata: {
+        plugin: 'fast-jev-compaction-opencode',
+        callsDropped: 3,
+      },
+    });
+    expect((event.result as { summary: string }).summary).toContain(
+      'retained conversation follows verbatim',
+    );
+    const log = readFileSync(logFile, 'utf8');
+    expect(log).toContain('chunked fallback failed');
+    expect(log).toContain('"outcome":"override"');
   });
 
   it('returns to OpenCode core when the summarizer fails', async () => {

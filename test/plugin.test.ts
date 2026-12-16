@@ -57,6 +57,17 @@ describe('resolveConfig', () => {
     expect(config.maxQuestions).toBeUndefined();
   });
 
+  it('passes fallback context and timeout through when set', () => {
+    const config = resolveConfig({
+      backend: 'systemone',
+      localModel: 'decision_text',
+      fallbackContextTokens: 256_000,
+      fallbackTimeoutMs: 450_000,
+    });
+    expect(config.fallbackContextTokens).toBe(256_000);
+    expect(config.fallbackTimeoutMs).toBe(450_000);
+  });
+
   it('carries a local bearer token without conflating it with the TypeSafe key', () => {
     const config = resolveConfig({ backend: 'local', localApiKey: 'sk-proxy', apiKey: 'sk-typesafe' });
     expect(config.localApiKey).toBe('sk-proxy');
