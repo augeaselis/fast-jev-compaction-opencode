@@ -390,17 +390,20 @@ describe('chunked summarizer fallback (hook)', () => {
     expect(log).toContain('"reason":"http-request-failed"');
   });
 
-  it('stays out when the transcript fits the summarizer window', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) =>
-      systemOneReply(String(init?.body)),
-    );
+  it('chains small transcripts too instead of falling back to core', async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = String(init?.body);
+      if (body.includes('"state"')) return systemOneReply(body);
+      return summaryReply('Objective: small chain.');
+    });
     vi.stubGlobal('fetch', fetchMock);
     const { hook } = await setupPlugin({
       backend: 'systemone',
       localModel: 'decision_text',
       preserveRecentMessages: 0,
       minReductionRatio: 1,
-      fallbackModel: 'small_summarizer',
+      fallbackModel: 'summarizer',
+      fallbackBaseUrl: 'http://127.0.0.1:9999/v1',
       fallbackContextTokens: 131_072,
     });
 
@@ -409,11 +412,27 @@ describe('chunked summarizer fallback (hook)', () => {
       messages: nativeOf(transcript(2)),
     };
     await hook(event);
-    expect(event.result).toBeUndefined();
-    for (const [, init] of fetchMock.mock.calls) {
-      expect(String(init?.body)).toContain('"state"'); // classifier only
-    }
+    expect(event.result).toMatchObject({
+      metadata: {
+        plugin: 'fast-jev-compaction-opencode',
+        fallback: 'chunked-summary',
+        chained: true,
+        chunks: 1,
+        model: 'summarizer',
+      },
+    });
+    expect((event.result as { summary: string }).summary).toContain('Objective: small chain.');
+    const summarizerCalls = fetchMock.mock.calls.filter(([, init]) =>
+      !String(init?.body).includes('"state"'),
+    );
+    expect(summarizerCalls).toHaveLength(2);
+    const promptText = summarizerCalls
+      .map(([, init]) => JSON.parse(String(init?.body)).messages[0].content as string)
+      .join('\n');
+    expect(promptText).toContain('Start the migration work');
+    expect(promptText).not.toContain('output 1:');
   });
+
 });
 
 describe('SystemOneClient request timeout', () => {

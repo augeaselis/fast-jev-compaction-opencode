@@ -437,15 +437,15 @@ On a compaction request:
 4. JEV classifies eligible calls/results — the history is fitted into one state,
    or sliced into consecutive buckets when it cannot fit one.
 5. The plugin rebuilds the retained transcript.
-6. When `fallbackModel` is set and the original transcript is oversized, the
-   retained transcript from step 5 is **chained** into the chunked summarizer,
-   which produces the checkpoint summary (see [Chunked fallback](#chunked-fallback)).
-   JEV does the pruning; the summarizer only sees what is left.
-7. For transcripts inside the fallback window, a reduction reaching
-   `minReductionRatio` ships the deterministic checkpoint verbatim.
-8. Otherwise OpenCode's normal compaction path remains available — or, with
-   `fallbackModel` set and an oversized transcript, the plugin's chunked summarizer
-   does.
+6. When `fallbackModel` is set, the retained transcript from step 5 is **always
+   chained** into the chunked summarizer, which produces the checkpoint summary
+   regardless of transcript size or reduction ratio (see
+   [Chunked fallback](#chunked-fallback)). JEV does the pruning; the summarizer
+   only sees what is left. If classification fails before producing a result, the
+   original transcript is chained instead.
+7. Without `fallbackModel`, a reduction reaching `minReductionRatio` ships the
+   deterministic checkpoint verbatim; otherwise OpenCode's normal compaction path
+   remains available.
 
 ### Current OpenCode limitation
 
@@ -552,9 +552,8 @@ elsewhere. The chunked fallback runs one request per chunk against
 `fallbackBaseUrl`, so it can run alongside a pooled decision model without
 oversubscribing it.
 
-The plugin can summarize instead: set `fallbackModel` (e.g. `summarizer`) and,
-when the original transcript exceeds 60% of `fallbackContextTokens`, it **chains**
-compaction:
+The plugin can summarize instead: set `fallbackModel` (e.g. `summarizer`) and every
+compaction **chains**:
 
 1. **Prune (fast-JEV)**: classify completed tool calls and rebuild the retained
    transcript. Partial answers are applied; unanswered calls stay.
@@ -562,8 +561,9 @@ compaction:
    original) and split it into consecutive message slices whose serialized form fits
    60% of `fallbackContextTokens` estimated tokens. A single message over the budget
    is head+tail truncated to fit, and the count is logged as `truncatedMessages`.
-   If classification itself failed before producing a result, the original transcript
-   is chunked instead.
+   A small retained transcript still goes to the summarizer as one chunk rather than
+   falling back to OpenCode core. If classification itself failed before producing a
+   result, the original transcript is chunked instead.
 3. **Map**: through the same `localConcurrency` cap, one chat-completions call per
    chunk (`model: fallbackModel`, `temperature: 0`, `max_tokens: 1200`) with the
    part prompt and the chunk's serialized text.
@@ -573,13 +573,13 @@ compaction:
 5. `event.result = { summary, metadata: { plugin, backend, fallback: "chunked-summary",
    chained, chunks, model, transcriptTokens, originalTranscriptTokens, ...JEV stats } }`.
 
-Transcripts inside the fallback window keep the verbatim fast-JEV checkpoint path.
 Progress is logged as `chunked fallback planned`, `chunked fallback part complete`
 (per chunk, with duration) and `chunked fallback reduce complete`.
 
-Any failure (transport, non-200, empty reply) — warn log; if the JEV result meets
-`minReductionRatio`, its verbatim checkpoint ships instead, otherwise OpenCode's
-normal compaction path remains available.
+Any summarizer failure (transport, non-200, empty reply) — warn log; if the JEV
+result meets `minReductionRatio`, its verbatim pruned checkpoint ships instead,
+otherwise OpenCode's normal compaction path remains available. `minReductionRatio`
+only governs this failure fallback when `fallbackModel` is configured.
 
 Per-request deadlines: 300s (`fallbackTimeoutMs`) for summarizer requests,
 `requestTimeoutMs` (default 180000) for classifier batches. A timed-out classifier

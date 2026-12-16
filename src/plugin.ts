@@ -3,7 +3,6 @@ import { Plugin } from '@opencode/plugin';
 import { JevClient } from './client.js';
 import { PartialCompactionError, compact, reductionRatio, resolveOptions } from './compact.js';
 import {
-  CHUNK_SHARE,
   FALLBACK_CONTEXT_TOKENS,
   FALLBACK_REQUEST_TIMEOUT_MS,
   chunkedSummary,
@@ -434,7 +433,6 @@ export const FastJevCompaction = Plugin.define({
       let originalTokens: number | undefined;
       let candidateCalls = 0;
 
-      const chunkBudgetTokens = Math.floor(config.fallbackContextTokens * CHUNK_SHARE);
       const tokensOf = (messages: readonly Message[]): number =>
         estimateTokens(serializeCompaction(messages));
       const originalTranscriptTokens = (): number => {
@@ -443,11 +441,6 @@ export const FastJevCompaction = Plugin.define({
         }
         return originalTokens;
       };
-      // Chain fast-JEV pruning into the summarizer for transcripts too large for
-      // the native compaction window; smaller transcripts keep the verbatim
-      // checkpoint path.
-      const chainingActive = (): boolean =>
-        config.fallbackModel !== undefined && originalTranscriptTokens() > chunkBudgetTokens;
 
       interface ChainedOutcome {
         originalTokens: number;
@@ -594,7 +587,7 @@ export const FastJevCompaction = Plugin.define({
               outcome: 'fallback',
               ...errorSummary(error),
             });
-            if (chainingActive()) {
+            if (config.fallbackModel) {
               await runChunkedFallback(transcript, {
                 originalTokens: originalTranscriptTokens(),
                 candidateCount: candidateCalls,
@@ -631,8 +624,32 @@ export const FastJevCompaction = Plugin.define({
           reduction: percent(ratio),
         });
 
-        const chain = chainingActive();
-        if (ratio < config.minReductionRatio) {
+        if (config.fallbackModel) {
+          // With a fallback summarizer configured, always chain: JEV filters
+          // first, then the summarizer summarizes the retained remainder.
+          const summarized = await runChunkedFallback(result.messages, {
+            originalTokens: originalTranscriptTokens(),
+            result,
+            ratio,
+            partial,
+            candidateCount: candidateCalls,
+          });
+          if (summarized) return;
+          if (ratio < config.minReductionRatio) {
+            const reason =
+              result.stats.requests === 0
+                ? 'no-eligible-completed-tool-calls'
+                : 'below-minimum-reduction';
+            logger.info('compaction outcome', {
+              session: sessionID,
+              outcome: 'fallback',
+              reason,
+              reduction: percent(ratio),
+              minimum: percent(config.minReductionRatio),
+            });
+            return;
+          }
+        } else if (ratio < config.minReductionRatio) {
           const reason =
             result.stats.requests === 0
               ? 'no-eligible-completed-tool-calls'
@@ -644,21 +661,7 @@ export const FastJevCompaction = Plugin.define({
             reduction: percent(ratio),
             minimum: percent(config.minReductionRatio),
           });
-          if (!chain) return;
-        }
-
-        if (chain) {
-          const summarized = await runChunkedFallback(result.messages, {
-            originalTokens: originalTranscriptTokens(),
-            result,
-            ratio,
-            partial,
-            candidateCount: candidateCalls,
-          });
-          if (summarized) return;
-          // Summarizer failed: keep the pruned verbatim checkpoint when it meets
-          // the minimum; otherwise leave the compaction to OpenCode core.
-          if (ratio < config.minReductionRatio) return;
+          return;
         }
 
         if (partial && partialError) {
@@ -675,8 +678,8 @@ export const FastJevCompaction = Plugin.define({
           outcome: 'fallback',
           ...errorSummary(error),
         });
-        if (chainingActive()) {
-          await runChunkedFallback(transcript ?? [], {
+        if (config.fallbackModel) {
+          await runChunkedFallback(transcript ?? toCompactionMessages(nativeMessages), {
             originalTokens: originalTranscriptTokens(),
             candidateCount: candidateCalls,
           });
