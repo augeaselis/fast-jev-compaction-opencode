@@ -63,9 +63,11 @@ describe('resolveConfig', () => {
       localModel: 'decision_text',
       fallbackContextTokens: 256_000,
       fallbackTimeoutMs: 450_000,
+      fallbackReasoningEffort: 'none',
     });
     expect(config.fallbackContextTokens).toBe(256_000);
     expect(config.fallbackTimeoutMs).toBe(450_000);
+    expect(config.fallbackReasoningEffort).toBe('none');
   });
 
   it('carries a local bearer token without conflating it with the TypeSafe key', () => {

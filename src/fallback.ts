@@ -135,6 +135,8 @@ export interface FallbackSummaryOptions {
   contextTokens: number;
   /** Override for tests; default {@link FALLBACK_REQUEST_TIMEOUT_MS}. */
   timeoutMs?: number;
+  /** OpenAI reasoning effort for the summarizer call (e.g. "none"); unset = server default. */
+  reasoningEffort?: string;
   /** Optional progress callback, one event per chunk and reduce step. */
   onProgress?: (event: string, fields: Record<string, unknown>) => void;
 }
@@ -145,8 +147,14 @@ export interface FallbackSummary {
   truncatedMessages: number;
 }
 
+const PART_PROMPT =
+  'extract durable facts for continuing the work (objective, requirements, decisions, work state, files, context) as terse single-line bullets under those headings; preserve exact paths, commands, identifiers, error strings. Hard limit: 200 words; no preamble or closing.';
+
 const SECTION_PROMPT =
-  'extract durable facts for continuing the work (objective, requirements, decisions, work state, files, context) as terse single-line bullets under those headings; preserve exact paths, commands, identifiers, error strings';
+  'Use exactly these sections: Objective / Requirements / Decisions / Work State (with Completed, Active, Blocked) / Next Move / Relevant Files / Important Context.';
+
+const TERSE_LIMIT =
+  'Be terse: single-line bullets only, no preamble or closing. Hard limit: at most 30 bullets (~450 words) total; omit empty sections. Keep exact paths, commands, identifiers, and error strings only where they matter.';
 
 async function chatCompletion(
   options: FallbackSummaryOptions,
@@ -164,6 +172,7 @@ async function chatCompletion(
       messages: [{ role: 'user', content }],
       temperature: 0,
       max_tokens: maxTokens,
+      ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
     }),
     signal: AbortSignal.timeout(options.timeoutMs ?? FALLBACK_REQUEST_TIMEOUT_MS),
   });
@@ -177,11 +186,20 @@ async function chatCompletion(
   } catch {
     throw new Error('fallback summarizer returned malformed JSON');
   }
-  const choices = (parsed as { choices?: Array<{ message?: { content?: unknown } }> } | null)
-    ?.choices;
-  const reply = choices?.[0]?.message?.content;
+  const result = parsed as {
+    choices?: Array<{
+      message?: { content?: unknown };
+      finish_reason?: string;
+    }>;
+    usage?: { completion_tokens?: number };
+  } | null;
+  const reply = result?.choices?.[0]?.message?.content;
   if (typeof reply !== 'string' || reply.trim().length === 0) {
-    throw new Error('fallback summarizer returned no content');
+    const finish = result?.choices?.[0]?.finish_reason ?? 'unknown';
+    const tokens = result?.usage?.completion_tokens;
+    throw new Error(
+      `fallback summarizer returned no content (finish=${finish}, completion_tokens=${tokens ?? 'unknown'})`,
+    );
   }
   return reply;
 }
@@ -199,11 +217,43 @@ export async function chunkedSummary(
   const budget = Math.floor(options.contextTokens * CHUNK_SHARE);
   const { chunks, truncatedMessages } = chunkTranscript(transcript, budget);
   if (chunks.length === 0) throw new Error('fallback summarizer got an empty transcript');
+  const single = chunks.length === 1;
   options.onProgress?.('chunked fallback planned', {
     chunks: chunks.length,
     budgetTokens: budget,
     truncatedMessages,
+    mode: single ? 'single' : 'map-reduce',
   });
+
+  // One chunk goes straight to the final checkpoint prompt: no map+reduce round trip.
+  if (single) {
+    const started = Date.now();
+    try {
+      const summary = await options.schedule(() =>
+        chatCompletion(
+          options,
+          [
+            'Summarize this coding session transcript into the final checkpoint summary.',
+            SECTION_PROMPT,
+            TERSE_LIMIT,
+            '',
+            chunks[0]!,
+          ].join('\n'),
+          REDUCE_MAX_TOKENS,
+        ),
+      );
+      options.onProgress?.('chunked fallback summary complete', {
+        durationMs: Date.now() - started,
+      });
+      return { summary, chunkCount: 1, truncatedMessages };
+    } catch (error) {
+      options.onProgress?.('chunked fallback summary failed', {
+        durationMs: Date.now() - started,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    }
+  }
 
   const parts = await Promise.all(
     chunks.map((text, index) => {
@@ -212,7 +262,7 @@ export async function chunkedSummary(
         try {
           const part = await chatCompletion(
             options,
-            `part ${index + 1} of ${chunks.length} of a coding session transcript; ${SECTION_PROMPT}\n\n${text}`,
+            `part ${index + 1} of ${chunks.length} of a coding session transcript; ${PART_PROMPT}\n\n${text}`,
             PART_MAX_TOKENS,
           );
           options.onProgress?.('chunked fallback part complete', {
@@ -238,16 +288,19 @@ export async function chunkedSummary(
   // `packages/core/src/session/compaction.ts` SUMMARY_TEMPLATE — the checkpoint
   // format is the contract; core owns its wording.
   const reduceStarted = Date.now();
-  const summary = await chatCompletion(
-    options,
-    [
-      'Combine these part summaries of one coding session transcript into the final checkpoint summary.',
-      'Use exactly these sections: Objective / Requirements / Decisions / Work State (with Completed, Active, Blocked) / Next Move / Relevant Files / Important Context.',
-      'Later parts take precedence where they conflict; keep exact paths, commands, identifiers, and error strings.',
-      '',
-      ...parts.map((part, index) => `--- part ${index + 1} of ${parts.length} ---\n${part}`),
-    ].join('\n'),
-    REDUCE_MAX_TOKENS,
+  const summary = await options.schedule(() =>
+    chatCompletion(
+      options,
+      [
+        'Combine these part summaries of one coding session transcript into the final checkpoint summary.',
+        SECTION_PROMPT,
+        'Later parts take precedence where they conflict.',
+        TERSE_LIMIT,
+        '',
+        ...parts.map((part, index) => `--- part ${index + 1} of ${parts.length} ---\n${part}`),
+      ].join('\n'),
+      REDUCE_MAX_TOKENS,
+    ),
   );
   options.onProgress?.('chunked fallback reduce complete', {
     durationMs: Date.now() - reduceStarted,

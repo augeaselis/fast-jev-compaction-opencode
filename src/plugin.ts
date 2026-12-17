@@ -82,6 +82,8 @@ export interface FastJevConfig extends CompactOptions {
   fallbackApiKey?: string;
   fallbackContextTokens: number;
   fallbackTimeoutMs: number;
+  /** Reasoning effort for fallback summarizer requests; unset = server default. */
+  fallbackReasoningEffort?: string;
   /** System One serialized request-body cap; unset = the client's conservative default. */
   maxRequestBytes?: number;
   /** System One questions-per-request cap; unset = the client default (64). */
@@ -154,6 +156,7 @@ export function resolveConfig(options: PluginOptions = {}): FastJevConfig {
     'fallbackModel',
     'fallbackBaseUrl',
     'fallbackApiKey',
+    'fallbackReasoningEffort',
   ] as const) {
     const value = stringOption(options, key);
     if (value) config[key] = value;
@@ -423,6 +426,7 @@ export const FastJevCompaction = Plugin.define({
       fallbackModel: config.fallbackModel,
       fallbackContextTokens: config.fallbackContextTokens,
       fallbackTimeoutMs: config.fallbackTimeoutMs,
+      fallbackReasoningEffort: config.fallbackReasoningEffort,
       logFile,
     });
 
@@ -465,6 +469,7 @@ export const FastJevCompaction = Plugin.define({
             fetch,
             contextTokens: config.fallbackContextTokens,
             timeoutMs: config.fallbackTimeoutMs,
+            reasoningEffort: config.fallbackReasoningEffort,
             onProgress: (eventName, fields) =>
               logger.info(eventName, { session: sessionID, model: config.fallbackModel, ...fields }),
           });

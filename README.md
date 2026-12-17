@@ -489,6 +489,7 @@ current OpenCode V2 compaction hook can express.
 | `fallbackApiKey` | `localApiKey` | Bearer token for the fallback summarizer endpoint |
 | `fallbackContextTokens` | `131072` | Fallback summarizer's context window; chunks use 60% of it |
 | `fallbackTimeoutMs` | `300000` | Per-request deadline for fallback summarizer calls |
+| `fallbackReasoningEffort` | none | `reasoning_effort` sent on summarizer requests (e.g. `"none"` to skip thinking) |
 
 ## Sizing to the decision server
 
@@ -564,17 +565,23 @@ compaction **chains**:
    A small retained transcript still goes to the summarizer as one chunk rather than
    falling back to OpenCode core. If classification itself failed before producing a
    result, the original transcript is chunked instead.
-3. **Map**: through the same `localConcurrency` cap, one chat-completions call per
-   chunk (`model: fallbackModel`, `temperature: 0`, `max_tokens: 1200`) with the
-   part prompt and the chunk's serialized text.
-4. **Reduce**: one final call (`max_tokens: 3000`) combining the part summaries in
-   order into the final checkpoint summary, using the exact section template
-   OpenCode core expects.
-5. `event.result = { summary, metadata: { plugin, backend, fallback: "chunked-summary",
+3. **Single chunk (one request)**: when the retained transcript fits one chunk, it
+   goes straight to the final checkpoint prompt in one chat-completions call
+   (`model: fallbackModel`, `temperature: 0`, `max_tokens: 3000`, optional
+   `reasoning_effort: fallbackReasoningEffort`) — no map+reduce round trip. The
+   prompt carries strict bullet/word limits because some gateways do not enforce
+   `max_tokens` for reasoning models.
+4. **Multi-chunk map**: through the same `localConcurrency` cap, one call per chunk
+   (`max_tokens: 1200`) with the part prompt and the chunk's serialized text.
+5. **Reduce**: one final call (`max_tokens: 3000`) through the same scheduler,
+   combining the part summaries in order into the final checkpoint summary using the
+   exact section template OpenCode core expects.
+6. `event.result = { summary, metadata: { plugin, backend, fallback: "chunked-summary",
    chained, chunks, model, transcriptTokens, originalTranscriptTokens, ...JEV stats } }`.
 
-Progress is logged as `chunked fallback planned`, `chunked fallback part complete`
-(per chunk, with duration) and `chunked fallback reduce complete`.
+Progress is logged as `chunked fallback planned` (with `mode`), then either
+`chunked fallback summary complete` for a single chunk, or `chunked fallback part
+complete` (per chunk, with duration) and `chunked fallback reduce complete`.
 
 Any summarizer failure (transport, non-200, empty reply) — warn log; if the JEV
 result meets `minReductionRatio`, its verbatim pruned checkpoint ships instead,

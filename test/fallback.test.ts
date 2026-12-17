@@ -284,6 +284,7 @@ describe('chunked summarizer fallback (hook)', () => {
       fallbackModel: 'summarizer',
       fallbackBaseUrl: 'http://127.0.0.1:9999/v1',
       fallbackContextTokens: 200,
+      fallbackReasoningEffort: 'none',
     });
 
     const event: Record<string, unknown> = {
@@ -301,7 +302,7 @@ describe('chunked summarizer fallback (hook)', () => {
       },
     });
     const metadata = (event.result as { metadata: Record<string, unknown> }).metadata;
-    expect(metadata.chunks).toBeGreaterThanOrEqual(1);
+    expect(metadata.chunks).toBe(1);
     expect(metadata.originalTranscriptTokens).toBeGreaterThan(120);
     expect(metadata.transcriptTokens).toBeLessThan(metadata.originalTranscriptTokens as number);
     expect(metadata.truncatedMessages).toBe(0);
@@ -311,10 +312,13 @@ describe('chunked summarizer fallback (hook)', () => {
     const summarizerCalls = fetchMock.mock.calls.filter(([, init]) =>
       !String(init?.body).includes('"state"'),
     );
-    expect(summarizerCalls.length).toBe((metadata.chunks as number) + 1);
-    const promptText = summarizerCalls
-      .map(([, init]) => JSON.parse(String(init?.body)).messages[0].content as string)
-      .join('\n');
+    expect(summarizerCalls).toHaveLength(1);
+    const summarizerBody = JSON.parse(String(summarizerCalls[0]![1]?.body));
+    expect(summarizerBody.reasoning_effort).toBe('none');
+    const promptText = [summarizerBody.messages[0].content as string].join('\n');
+    expect(promptText).toContain('final checkpoint summary');
+    expect(promptText).toContain('Objective / Requirements / Decisions');
+    expect(promptText).toContain('Hard limit');
     // The summarizer sees the JEV-pruned remainder, never the dropped calls/results.
     expect(promptText).toContain('Start the migration work');
     expect(promptText).toContain('Step 3');
@@ -325,7 +329,7 @@ describe('chunked summarizer fallback (hook)', () => {
     expect(log).toContain('"fallback":"chunked-summary"');
     expect(log).toContain('"chained":true');
     expect(log).toContain('chunked fallback planned');
-    expect(log).toContain('chunked fallback part complete');
+    expect(log).toContain('chunked fallback summary complete');
   });
 
   it('ships the verbatim pruned checkpoint if the summarizer fails after a strong reduction', async () => {
@@ -425,7 +429,7 @@ describe('chunked summarizer fallback (hook)', () => {
     const summarizerCalls = fetchMock.mock.calls.filter(([, init]) =>
       !String(init?.body).includes('"state"'),
     );
-    expect(summarizerCalls).toHaveLength(2);
+    expect(summarizerCalls).toHaveLength(1);
     const promptText = summarizerCalls
       .map(([, init]) => JSON.parse(String(init?.body)).messages[0].content as string)
       .join('\n');
