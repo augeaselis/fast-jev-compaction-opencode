@@ -484,10 +484,10 @@ current OpenCode V2 compaction hook can express.
 | `maxQuestions` | `64` (System One) | Questions per request; the hosted gateway rejects more than 64 |
 | `minReductionRatio` | `0.25` | Fall back to native compaction below this reduction |
 | `logFile` | OpenCode data log path | Override diagnostics file |
-| `fallbackModel` | none | Model for the plugin's chunked summarizer fallback (e.g. `small_summarizer`) |
+| `fallbackModel` | none | Model for the plugin's chunked summarizer fallback (e.g. `small_summarizer`); `"self"` uses the session's own model, chunked at 60% of its configured `limit.context` |
 | `fallbackBaseUrl` | `localBaseUrl` | Base URL the fallback summarizer model is served at |
 | `fallbackApiKey` | `localApiKey` | Bearer token for the fallback summarizer endpoint |
-| `fallbackContextTokens` | `131072` | Fallback summarizer's context window; chunks use 60% of it |
+| `fallbackContextTokens` | `131072` | Fallback summarizer's context window; chunks use 60% of it. With `fallbackModel: "self"` this is the ceiling / miss fallback when the session model's `limit.context` is unknown |
 | `fallbackTimeoutMs` | `300000` | Per-request deadline for fallback summarizer calls |
 | `fallbackReasoningEffort` | none | `reasoning_effort` sent on summarizer requests (e.g. `"none"` to skip thinking) |
 
@@ -554,13 +554,26 @@ elsewhere. The chunked fallback runs one request per chunk against
 oversubscribing it.
 
 The plugin can summarize instead: set `fallbackModel` (e.g. `summarizer`) and every
-compaction **chains**:
+compaction **chains**.
+
+Set `fallbackModel: "self"` to summarize with the session's own model instead of
+a separate summarizer: the fallback resolves per compaction event to that
+model and chunks at 60% of its configured `limit.context` (from the provider
+model config in `opencode.json`, read via the host's model list), falling
+back to `fallbackContextTokens` when the limit is unknown. No separate
+summarizer model needs to be configured, and the fallback can use the same
+large context window as the session itself.
+
+With a named `fallbackModel`, behaviour is unchanged: that model is used
+with `fallbackContextTokens` as its context window.
 
 1. **Prune (fast-JEV)**: classify completed tool calls and rebuild the retained
    transcript. Partial answers are applied; unanswered calls stay.
 2. **Chunk**: take the JEV-retained transcript (`result.messages`, not the raw
    original) and split it into consecutive message slices whose serialized form fits
-   60% of `fallbackContextTokens` estimated tokens. A single message over the budget
+   60% of the resolved fallback context (the session model's `limit.context` for
+   `fallbackModel: "self"`, otherwise `fallbackContextTokens`) estimated tokens.
+   A single message over the budget
    is head+tail truncated to fit, and the count is logged as `truncatedMessages`.
    A small retained transcript still goes to the summarizer as one chunk rather than
    falling back to OpenCode core. If classification itself failed before producing a

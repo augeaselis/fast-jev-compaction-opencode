@@ -7,6 +7,7 @@ import {
   FastJevCompaction,
   createAsker,
   resolveConfig,
+  resolveFallback,
   serializeCompaction,
   toCompactionMessages,
   type NativeMessage,
@@ -74,6 +75,62 @@ describe('resolveConfig', () => {
     const config = resolveConfig({ backend: 'local', localApiKey: 'sk-proxy', apiKey: 'sk-typesafe' });
     expect(config.localApiKey).toBe('sk-proxy');
     expect(config.apiKey).toBe('sk-typesafe');
+  });
+});
+
+describe('resolveFallback', () => {
+  const eventModel = { id: 'orchestrator', providerID: 'berrion-garden' };
+
+  it("resolves 'self' to the event model at its looked-up context", () => {
+    const config = resolveConfig({
+      fallbackModel: 'self',
+      fallbackContextTokens: 256_000,
+    });
+    const lookup = vi.fn((providerID: string, modelID: string) =>
+      providerID === 'berrion-garden' && modelID === 'orchestrator' ? 384_000 : undefined,
+    );
+
+    expect(resolveFallback(config, eventModel, lookup)).toEqual({
+      model: 'orchestrator',
+      contextTokens: 384_000,
+    });
+    expect(lookup).toHaveBeenCalledWith('berrion-garden', 'orchestrator');
+  });
+
+  it("falls back to fallbackContextTokens for 'self' when the lookup misses", () => {
+    const config = resolveConfig({
+      fallbackModel: 'self',
+      fallbackContextTokens: 384_000,
+    });
+
+    expect(resolveFallback(config, eventModel, () => undefined)).toEqual({
+      model: 'orchestrator',
+      contextTokens: 384_000,
+    });
+  });
+
+  it("returns no fallback for 'self' when there is no event model", () => {
+    const config = resolveConfig({ fallbackModel: 'self', fallbackContextTokens: 384_000 });
+    const lookup = vi.fn(() => 384_000);
+
+    expect(resolveFallback(config, undefined, lookup)).toBeUndefined();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('keeps an explicit fallback model and its configured context unchanged', () => {
+    const config = resolveConfig({
+      fallbackModel: 'summarizer',
+      fallbackContextTokens: 256_000,
+    });
+
+    expect(resolveFallback(config, eventModel, () => 384_000)).toEqual({
+      model: 'summarizer',
+      contextTokens: 256_000,
+    });
+  });
+
+  it('returns no fallback when fallbackModel is unset', () => {
+    expect(resolveFallback(resolveConfig({}), eventModel, () => 384_000)).toBeUndefined();
   });
 });
 
@@ -321,6 +378,67 @@ describe('OpenCode V2 adapter', () => {
     expect(readFileSync(logFile, 'utf8')).toContain(
       '"reason":"no-eligible-completed-tool-calls"',
     );
+  });
+
+  it("summarizes with the session model when fallbackModel is 'self'", async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const logDirectory = mkdtempSync(join(tmpdir(), 'fast-jev-self-fallback-test-'));
+    temporaryDirectories.push(logDirectory);
+    const logFile = join(logDirectory, 'plugin.log');
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: 'checkpoint summary' } }] }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    let hook: ((event: Record<string, unknown>) => Promise<void>) | undefined;
+    await FastJevCompaction.setup({
+      options: {
+        backend: 'systemone',
+        preserveRecentMessages: 0,
+        fallbackModel: 'self',
+        fallbackBaseUrl: 'http://127.0.0.1:1234/v1',
+        fallbackContextTokens: 256_000,
+        logFile,
+      },
+      model: {
+        async list() {
+          return {
+            data: [
+              {
+                providerID: 'berrion-garden',
+                id: 'orchestrator',
+                modelID: 'orchestrator',
+                limit: { context: 384_000, output: 32_000 },
+              },
+            ],
+          };
+        },
+      },
+      session: {
+        async hook(name: string, callback: (event: Record<string, unknown>) => Promise<void>) {
+          if (name === 'compaction') hook = callback;
+          return { dispose: async () => undefined };
+        },
+      },
+    } as never);
+
+    const event: Record<string, unknown> = {
+      sessionID: 'ses_self_fallback',
+      model: { id: 'orchestrator', providerID: 'berrion-garden' },
+      messages,
+    };
+    await hook!(event);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(body.model).toBe('orchestrator');
+    expect(event.result).toMatchObject({
+      summary: 'checkpoint summary',
+      metadata: { fallback: 'chunked-summary', model: 'orchestrator' },
+    });
+    expect(readFileSync(logFile, 'utf8')).toContain('"fallbackModel":"self"');
   });
 });
 

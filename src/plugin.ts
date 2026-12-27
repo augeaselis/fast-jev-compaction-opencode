@@ -74,12 +74,21 @@ export interface FastJevConfig extends CompactOptions {
   localConcurrency: number;
   localContextTokens: number;
   minReductionRatio: number;
-  /** Model for the plugin's chunked summarizer fallback; unset = core handles it. */
+  /**
+   * Model for the plugin's chunked summarizer fallback; unset = core handles it.
+   * The exact sentinel `'self'` resolves per compaction to the session's own
+   * model (see {@link resolveFallback}).
+   */
   fallbackModel?: string;
   /** Defaults to `localBaseUrl`. */
   fallbackBaseUrl?: string;
   /** Defaults to `localApiKey`. */
   fallbackApiKey?: string;
+  /**
+   * Fallback summarizer's context window. With `fallbackModel: 'self'` this
+   * is the ceiling / miss fallback, used only when the session model's
+   * configured `limit.context` cannot be looked up.
+   */
   fallbackContextTokens: number;
   fallbackTimeoutMs: number;
   /** Reasoning effort for fallback summarizer requests; unset = server default. */
@@ -163,6 +172,49 @@ export function resolveConfig(options: PluginOptions = {}): FastJevConfig {
   }
 
   return config;
+}
+
+export interface FallbackModelRef {
+  id: string;
+  providerID: string;
+  variant?: string;
+}
+
+/** Looks up a model's configured context window; `undefined` when unknown. */
+export type FallbackContextLookup = (providerID: string, modelID: string) => number | undefined;
+
+export interface ResolvedFallback {
+  model: string;
+  contextTokens: number;
+}
+
+/**
+ * Resolves the chunked fallback for one compaction event.
+ *
+ * `'self'` (exact, case-sensitive) summarizes with the session's own model,
+ * chunking at its configured `limit.context` via `lookupContext`, falling
+ * back to `config.fallbackContextTokens` when the lookup misses or there is
+ * no event model. Any other `fallbackModel` is used verbatim with
+ * `config.fallbackContextTokens`; no `fallbackModel` means no fallback.
+ */
+export function resolveFallback(
+  config: Pick<FastJevConfig, 'fallbackModel' | 'fallbackContextTokens'>,
+  eventModel: FallbackModelRef | undefined | null,
+  lookupContext: FallbackContextLookup,
+): ResolvedFallback | undefined {
+  if (!config.fallbackModel) return undefined;
+  if (config.fallbackModel === 'self') {
+    if (!eventModel) return undefined;
+    const lookedUp = lookupContext(eventModel.providerID, eventModel.id);
+    return {
+      model: eventModel.id,
+      contextTokens:
+        lookedUp !== undefined && Number.isFinite(lookedUp) && lookedUp > 0
+          ? lookedUp
+          : config.fallbackContextTokens,
+    };
+  }
+  return { model: config.fallbackModel, contextTokens: config.fallbackContextTokens };
 }
 
 function textOf(value: unknown): string {
@@ -396,6 +448,54 @@ export const FastJevCompaction = Plugin.define({
     // The chunked fallback maps its part requests through this cap too, so a
     // summarizing compaction cannot oversubscribe the endpoint either.
     const fallbackSchedule = createScheduler(config.localConcurrency);
+
+    // `ctx.model.get` / `ctx.model.list` shapes vary across host versions, so
+    // read the session model's configured limit through a minimal structural
+    // view and hand `resolveFallback` a plain context-token lookup.
+    type ModelInfoLike = { providerID?: string; id?: string; modelID?: string; limit?: { context?: number } };
+    type ModelDomainLike = {
+      get?: (providerID: string, modelID: string) => Promise<ModelInfoLike | undefined> | ModelInfoLike | undefined;
+      list?: () => Promise<{ data?: ModelInfoLike[] } | ModelInfoLike[]>;
+    };
+    const resolveEventFallback = async (
+      eventModel: FallbackModelRef | undefined,
+    ): Promise<ResolvedFallback | undefined> => {
+      if (config.fallbackModel !== 'self' || !eventModel) {
+        return resolveFallback(config, eventModel, () => undefined);
+      }
+      let lookup: FallbackContextLookup = () => undefined;
+      let lookedUp = false;
+      const contextFor = (info: ModelInfoLike | undefined): number | undefined => {
+        const context = info?.limit?.context;
+        return context !== undefined && Number.isFinite(context) && context > 0 ? context : undefined;
+      };
+      const bindLookup = (context: number): void => {
+        lookedUp = true;
+        lookup = (providerID, modelID) =>
+          providerID === eventModel.providerID && modelID === eventModel.id ? context : undefined;
+      };
+      try {
+        const domain = ctx.model as ModelDomainLike | undefined;
+        if (typeof domain?.get === 'function') {
+          const context = contextFor(await domain.get(eventModel.providerID, eventModel.id));
+          if (context !== undefined) bindLookup(context);
+        }
+        if (!lookedUp && typeof domain?.list === 'function') {
+          const listed = await domain.list();
+          const entries: ModelInfoLike[] = Array.isArray(listed) ? listed : (listed.data ?? []);
+          const found = entries.find(
+            (entry) =>
+              entry.providerID === eventModel.providerID &&
+              (entry.id === eventModel.id || entry.modelID === eventModel.id),
+          );
+          const context = contextFor(found);
+          if (context !== undefined) bindLookup(context);
+        }
+      } catch {
+        // Lookup miss: `resolveFallback` falls back to `fallbackContextTokens`.
+      }
+      return resolveFallback(config, eventModel, lookup);
+    };
     const backendDetails =
       config.backend === 'local' || config.backend === 'systemone'
         ? {
@@ -433,6 +533,8 @@ export const FastJevCompaction = Plugin.define({
     await ctx.session.hook('compaction', async (event) => {
       const sessionID = event.sessionID;
       const nativeMessages = event.messages as unknown as NativeMessage[];
+      // Resolved once per event: `'self'` depends on this session's model.
+      const fallback = await resolveEventFallback(event.model);
       let transcript: Message[] | undefined;
       let originalTokens: number | undefined;
       let candidateCalls = 0;
@@ -458,20 +560,20 @@ export const FastJevCompaction = Plugin.define({
         source: readonly Message[],
         chain: ChainedOutcome,
       ): Promise<boolean> => {
-        if (!config.fallbackModel || source.length === 0) return false;
+        if (!fallback || source.length === 0) return false;
         const transcriptTokens = tokensOf(source);
         try {
           const summary = await chunkedSummary(source, {
             baseUrl: config.fallbackBaseUrl ?? config.localBaseUrl ?? LOCAL_BASE_URL,
-            model: config.fallbackModel,
+            model: fallback.model,
             apiKey: config.fallbackApiKey ?? config.localApiKey,
             schedule: fallbackSchedule,
             fetch,
-            contextTokens: config.fallbackContextTokens,
+            contextTokens: fallback.contextTokens,
             timeoutMs: config.fallbackTimeoutMs,
             reasoningEffort: config.fallbackReasoningEffort,
             onProgress: (eventName, fields) =>
-              logger.info(eventName, { session: sessionID, model: config.fallbackModel, ...fields }),
+              logger.info(eventName, { session: sessionID, model: fallback.model, ...fields }),
           });
           const result = chain.result;
           event.result = {
@@ -482,7 +584,7 @@ export const FastJevCompaction = Plugin.define({
               fallback: 'chunked-summary',
               chained: result !== undefined,
               chunks: summary.chunkCount,
-              model: config.fallbackModel,
+              model: fallback.model,
               transcriptTokens,
               originalTranscriptTokens: chain.originalTokens,
               truncatedMessages: summary.truncatedMessages,
@@ -592,7 +694,7 @@ export const FastJevCompaction = Plugin.define({
               outcome: 'fallback',
               ...errorSummary(error),
             });
-            if (config.fallbackModel) {
+            if (fallback) {
               await runChunkedFallback(transcript, {
                 originalTokens: originalTranscriptTokens(),
                 candidateCount: candidateCalls,
@@ -629,7 +731,7 @@ export const FastJevCompaction = Plugin.define({
           reduction: percent(ratio),
         });
 
-        if (config.fallbackModel) {
+        if (fallback) {
           // With a fallback summarizer configured, always chain: JEV filters
           // first, then the summarizer summarizes the retained remainder.
           const summarized = await runChunkedFallback(result.messages, {
@@ -683,7 +785,7 @@ export const FastJevCompaction = Plugin.define({
           outcome: 'fallback',
           ...errorSummary(error),
         });
-        if (config.fallbackModel) {
+        if (fallback) {
           await runChunkedFallback(transcript ?? toCompactionMessages(nativeMessages), {
             originalTokens: originalTranscriptTokens(),
             candidateCount: candidateCalls,
